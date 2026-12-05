@@ -33,6 +33,21 @@ from a loaded run. Speed is the only unstable column.
 The `miracles/` store is not runnable here: it needs the Linux shared library
 and the 12 GiB / 3.22B-row corpus.
 
+Re-ran the `miracles/` demo here (Windows, MinGW gcc 15.2, ctypes, 16 GB RAM),
+after building `xenodb.dll` with the command in `xenodb_demo.py`:
+
+```
+Ingest & Compress 12.00 GiB -> 860.73 MiB (7.00% | x14.3) in 42.27s
+[SQL 1] COUNT=3,221,225,472 | AVG=-0.000015 | MIN=-1.000 | MAX=85.00   (0.58 ms)
+[SQL 2] WHERE val>18.0: 32.56 ms | Pruned=99.9232% | Hits=151 | MAX=85.00
+[SQL 3] Anomalies=211
+[AUDIT] 50/50 tiles memcmp==0 | VmHWM: 927656 kB
+```
+
+The compression ratio, COUNT, 151 hits, 211 anomalies, 99.9232% pruning and
+50/50 round-trip match the README exactly. The `WHERE` query took 32.56 ms here
+against 3.69 ms in the 8-core Linux run; that column is core-count dependent.
+
 ## Build and run
 
 ```bash
