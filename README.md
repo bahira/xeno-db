@@ -26,9 +26,12 @@ I/O-bound stores, not necessarily on a warm 32 MiB in page cache.
 
 Re-run here (WSL, 2 cores, gcc 13.3): `32.0 MiB -> 22.17 MiB (69.29%)`,
 `Roundtrip memcmp==0: EXACT`, `Pruned=3891/4096 tiles`, `COUNT=84115 (EXACT)` --
-identical to the audit above. The pushdown speedup was **6.5x to 8.3x** over four
-runs (`Raw 34-40 ms vs XenoDB 4.3-6.2 ms`), not 0.12x: that earlier figure came
-from a loaded run. Speed is the only unstable column.
+identical to the audit above. The pushdown speed is the only unstable column and
+was **slower** in this session: over three runs `Raw 21-28 ms vs XenoDB
+72-132 ms` (**0.21x-0.37x**). An earlier run reported 6.5x-8.3x and the audit
+0.12x; they do not reproduce together, so treat the speedup as workload-, cache-
+and core-dependent, not as a fixed win. On a warm 32 MiB store already in page
+cache, a 2-core machine has no I/O to hide behind the per-tile decode.
 
 The `miracles/` store is not runnable here: it needs the Linux shared library
 and the 12 GiB / 3.22B-row corpus.
@@ -47,6 +50,16 @@ Ingest & Compress 12.00 GiB -> 860.73 MiB (7.00% | x14.3) in 42.27s
 The compression ratio, COUNT, 151 hits, 211 anomalies, 99.9232% pruning and
 50/50 round-trip match the README exactly. The `WHERE` query took 32.56 ms here
 against 3.69 ms in the 8-core Linux run; that column is core-count dependent.
+
+`suite/run_real_corpus.py` was run here for **part 1 only** (after
+`apt install python3-numpy python3-pandas python3-sklearn` and building
+`libxenodb.so` from `suite/xenodb.c`): the real sklearn BreastCancer 4M-row
+column compresses to `69.29%`, and `WHERE mean_area >= 1500` gives
+`COUNT=98418` exactly matching Pandas with `sum_err=0` (one run: XenoDB
+10.57 ms vs Pandas 13.34 ms). Parts 2-3 cannot run here: they call
+`xenofs_pack_unified4k_bf16` (not exported by any library in this workspace)
+and load `libpython3.11.so` (absent). The script is kept as pasted for the
+Linux setup it was written for.
 
 ## Build and run
 
