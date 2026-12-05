@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <omp.h>
@@ -144,11 +145,47 @@ int xenodb_read_all_bf16(const char* path, uint16_t* out_col, size_t max_rows, s
     return 0;
 }
 
+// Persistent read-only mapping for queries. An OLAP workload runs many queries
+// on the same store; re-mmapping each time re-faults every touched page, which
+// dominates query time on a 2-core machine. Single-entry cache keyed by
+// path+inode+size+mtime, invalidated when the file changes. Not thread-safe
+// across different paths (the query's own OpenMP region runs after this lock-free
+// setup). The mapping lives for the process lifetime by design.
+typedef struct {
+    char path[4096];
+    int fd;
+    const uint8_t* map;
+    size_t size;
+    dev_t dev;
+    ino_t ino;
+    long mtime_s, mtime_ns;
+} XdbMapCache;
+static XdbMapCache g_map = { .fd = -1 };
+
+static const uint8_t* xdb_get_map(const char* path, size_t* out_size) {
+    struct stat st;
+    if (stat(path, &st) != 0) return NULL;
+    if (g_map.map && g_map.size == (size_t)st.st_size && g_map.dev == st.st_dev &&
+        g_map.ino == st.st_ino && g_map.mtime_s == (long)st.st_mtim.tv_sec &&
+        g_map.mtime_ns == (long)st.st_mtim.tv_nsec && !strcmp(g_map.path, path)) {
+        *out_size = g_map.size; return g_map.map;
+    }
+    if (g_map.map) { munmap((void*)g_map.map, g_map.size); close(g_map.fd); g_map.map = NULL; g_map.fd = -1; }
+    int fd = open(path, O_RDONLY); if (fd < 0) return NULL;
+    struct stat st2; if (fstat(fd, &st2) != 0) { close(fd); return NULL; }
+    const uint8_t* map = mmap(NULL, (size_t)st2.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return NULL; }
+    snprintf(g_map.path, sizeof g_map.path, "%s", path);
+    g_map.fd = fd; g_map.map = map; g_map.size = (size_t)st2.st_size;
+    g_map.dev = st2.st_dev; g_map.ino = st2.st_ino;
+    g_map.mtime_s = (long)st2.st_mtim.tv_sec; g_map.mtime_ns = (long)st2.st_mtim.tv_nsec;
+    *out_size = g_map.size; return map;
+}
+
 int xenodb_query_ge(const char* path, float threshold, XenoDbStats* stats) {
-    int fd = open(path, O_RDONLY); if (fd < 0) return -1;
-    struct stat st; fstat(fd, &st);
-    const uint8_t* map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) { close(fd); return -1; }
+    size_t msize; const uint8_t* map = xdb_get_map(path, &msize);
+    if (!map) return -1;
+    (void)msize;
     XdbHeader hdr; memcpy(&hdr, map, sizeof(hdr));
     const XdbTileDir* dir = (const XdbTileDir*)(map + sizeof(hdr));
 
@@ -214,6 +251,5 @@ int xenodb_query_ge(const char* path, float threshold, XenoDbStats* stats) {
     }
     stats->count = g_cnt; stats->sum = g_sum; stats->tiles_total = hdr.n_tiles;
     stats->tiles_pruned_max = p_max; stats->tiles_fast_min = p_min; stats->tiles_mantissa_skipped = p_msk;
-    munmap((void*)map, (size_t)st.st_size); close(fd);
     return 0;
 }

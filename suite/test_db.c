@@ -68,6 +68,14 @@ int main(void) {
            (unsigned long long)st.count, ok_q ? "EXACT" : "FAIL");
     printf("  Fair baseline: full decompress+scan=%.2f ms vs XenoDB=%.2f ms (x%.2f) | COUNT=%llu (%s)\n",
            dt_ra*1e3, dt_xdb*1e3, dt_ra/dt_xdb, (unsigned long long)ra_cnt, ok_ra ? "EXACT" : "FAIL");
+    // Amortized: the first query maps the store (cold page faults); later ones
+    // reuse the persistent mapping and only pay the per-tile decode.
+    XenoDbStats st2; double tw = now_s();
+    for (int r = 0; r < 50; r++) xenodb_query_ge(db_path, 64.0f, &st2);
+    double dt_warm = (now_s() - tw) / 50;
+    int ok_w = (st2.count == gt_cnt && fabs(st2.sum - gt_sum) < 1e-6);
+    printf("  Repeat (persistent map): cold first=%.2f ms, warm avg=%.2f ms/query (x%.1f) | COUNT=%llu (%s)\n",
+           dt_xdb*1e3, dt_warm*1e3, dt_xdb/dt_warm, (unsigned long long)st2.count, ok_w ? "EXACT" : "FAIL");
     free(col); free(rec);
-    return (!ok_rt || !ok_q || !ok_ra) ? 1 : 0;
+    return (!ok_rt || !ok_q || !ok_ra || !ok_w) ? 1 : 0;
 }

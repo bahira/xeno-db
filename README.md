@@ -45,6 +45,15 @@ The fair baseline is decompress-everything-then-scan, now printed by `test_db`
 guaranteed on 2 loaded cores. Byte counts (ratio, COUNT, pruning) are stable;
 times are not.
 
+**Fixed:** `xenodb_query_ge` now reuses a persistent mapping (single-entry cache
+keyed by path+inode+size+mtime, invalidated when the file changes) instead of
+`mmap`+`munmap` on every call. `test_db` measures it: the cold first query still
+pays the page faults (`268-556 ms`), but the next 50 average **11-14 ms/query**
+(**21x-40x** faster, COUNT `EXACT`). The warm time is the real per-tile decode;
+the mapping was the rest. This is the OLAP case (many queries on one store); a
+single one-shot query still pays the first mapping. `pread` was measured too and
+is not faster here (200 ms to copy 23 MiB on WSL).
+
 The `miracles/` store is not runnable here: it needs the Linux shared library
 and the 12 GiB / 3.22B-row corpus.
 
