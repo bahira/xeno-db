@@ -76,6 +76,19 @@ int main(void) {
     int ok_w = (st2.count == gt_cnt && fabs(st2.sum - gt_sum) < 1e-6);
     printf("  Repeat (persistent map): cold first=%.2f ms, warm avg=%.2f ms/query (x%.1f) | COUNT=%llu (%s)\n",
            dt_xdb*1e3, dt_warm*1e3, dt_xdb/dt_warm, (unsigned long long)st2.count, ok_w ? "EXACT" : "FAIL");
+
+    // Cache invalidation: rewrite the store with different data and query again.
+    // If the persistent mapping were stale, COUNT would stay %llu instead of the new one.
+    uint16_t* col2 = malloc(N * 2);
+    for (size_t i = 0; i < N; i++) col2[i] = (uint16_t)(f2u(200.0f + (float)(i & 0x3F)) >> 16); // all >= 64
+    xenodb_write_bf16(db_path, col2, N);
+    uint64_t gt2 = 0; double gs2 = 0.0;
+    for (size_t i = 0; i < N; i++) { float vf = u2f((uint32_t)col2[i] << 16); if (vf >= 64.0f) { gt2++; gs2 += (double)vf; } }
+    XenoDbStats st3; xenodb_query_ge(db_path, 64.0f, &st3);
+    int ok_inv = (st3.count == gt2 && fabs(st3.sum - gs2) < 1e-3);
+    printf("  Cache invalidation (rewrite): COUNT=%llu == %llu, sum_err=%.2e (%s)\n",
+           (unsigned long long)st3.count, (unsigned long long)gt2, fabs(st3.sum - gs2), ok_inv ? "OK" : "STALE");
+    free(col2);
     free(col); free(rec);
-    return (!ok_rt || !ok_q || !ok_ra || !ok_w) ? 1 : 0;
+    return (!ok_rt || !ok_q || !ok_ra || !ok_w || !ok_inv) ? 1 : 0;
 }

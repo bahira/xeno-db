@@ -52,7 +52,11 @@ pays the page faults (`268-556 ms`), but the next 50 average **11-14 ms/query**
 (**21x-40x** faster, COUNT `EXACT`). The warm time is the real per-tile decode;
 the mapping was the rest. This is the OLAP case (many queries on one store); a
 single one-shot query still pays the first mapping. `pread` was measured too and
-is not faster here (200 ms to copy 23 MiB on WSL).
+is not faster here (200 ms to copy 23 MiB on WSL). The cache is tested: `test_db`
+rewrites the store with different data and asserts the next query returns the new
+`COUNT` (`16777216`, `sum_err=0`) instead of the stale `84115`. Under
+ASan+UBSan+LeakSanitizer the whole run exits 0 with **zero sanitizer reports**
+(the retained fd/mapping is process-lifetime by design, not a tracked leak).
 
 The `miracles/` store is not runnable here: it needs the Linux shared library
 and the 12 GiB / 3.22B-row corpus.
