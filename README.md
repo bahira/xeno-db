@@ -30,8 +30,20 @@ identical to the audit above. The pushdown speed is the only unstable column and
 was **slower** in this session: over three runs `Raw 21-28 ms vs XenoDB
 72-132 ms` (**0.21x-0.37x**). An earlier run reported 6.5x-8.3x and the audit
 0.12x; they do not reproduce together, so treat the speedup as workload-, cache-
-and core-dependent, not as a fixed win. On a warm 32 MiB store already in page
-cache, a 2-core machine has no I/O to hide behind the per-tile decode.
+and core-dependent, not as a fixed win.
+
+Profiled why (WSL, this machine): the cost is **not** the per-tile decode but the
+`mmap` page faults. Touching every page of the 22 MiB store takes 250-390 ms
+(~50 us per page under WSL), and `MAP_POPULATE` costs the same (225-287 ms), so no
+mapping flag avoids it. The directory-only loop is 0.01 ms once pages are
+resident. That is why a query that reads only 205 tiles still costs tens of ms,
+and why it cannot beat scanning an array that is already in RAM (never mapped).
+
+The fair baseline is decompress-everything-then-scan, now printed by `test_db`
+(`read_all_bf16` + linear scan, COUNT checked `EXACT`): pushdown was
+`0.81x-4.5x` that baseline over noisy runs, i.e. usually faster, but not
+guaranteed on 2 loaded cores. Byte counts (ratio, COUNT, pruning) are stable;
+times are not.
 
 The `miracles/` store is not runnable here: it needs the Linux shared library
 and the 12 GiB / 3.22B-row corpus.

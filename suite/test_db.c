@@ -34,8 +34,13 @@ int main(void) {
 
     // Verify lossless roundtrip memcmp == 0!
     uint16_t* rec = malloc(N * 2); size_t out_n = 0;
+    double tra0 = now_s();
     xenodb_read_all_bf16(db_path, rec, N, &out_n);
     int ok_rt = (out_n == N && memcmp(col, rec, N * 2) == 0);
+    // Fair baseline for pushdown: decompress everything, then scan.
+    uint64_t ra_cnt = 0; double ra_sum = 0.0;
+    for (size_t i = 0; i < out_n; i++) { float vf = u2f((uint32_t)rec[i] << 16); if (vf >= 64.0f) { ra_cnt++; ra_sum += (double)vf; } }
+    double dt_ra = now_s() - tra0;
 
     // Raw baseline scan
     double t0 = now_s();
@@ -54,12 +59,15 @@ int main(void) {
 
     FILE* fp = fopen(db_path, "rb"); fseek(fp, 0, SEEK_END); long fsz = ftell(fp); fclose(fp);
     int ok_q = (st.count == gt_cnt && fabs(st.sum - gt_sum) < 1e-6);
+    int ok_ra = (ra_cnt == gt_cnt && fabs(ra_sum - gt_sum) < 1e-6);
     printf("[libxenodb.so Disk OLAP] 32.0 MiB -> %.2f MiB (%.2f%%) | Roundtrip memcmp==0: %s\n",
            fsz/(1024.0*1024.0), 100.0*fsz/(N*2.0), ok_rt ? "EXACT" : "FAIL");
     printf("  Query WHERE x>=64.0: Raw=%.2f ms vs XenoDB=%.2f ms (x%.2f!) | Pruned=%llu/%llu tiles | COUNT=%llu (%s)\n",
            dt_raw*1e3, dt_xdb*1e3, dt_raw/dt_xdb,
            (unsigned long long)st.tiles_pruned_max, (unsigned long long)st.tiles_total,
            (unsigned long long)st.count, ok_q ? "EXACT" : "FAIL");
+    printf("  Fair baseline: full decompress+scan=%.2f ms vs XenoDB=%.2f ms (x%.2f) | COUNT=%llu (%s)\n",
+           dt_ra*1e3, dt_xdb*1e3, dt_ra/dt_xdb, (unsigned long long)ra_cnt, ok_ra ? "EXACT" : "FAIL");
     free(col); free(rec);
-    return (!ok_rt || !ok_q) ? 1 : 0;
+    return (!ok_rt || !ok_q || !ok_ra) ? 1 : 0;
 }
