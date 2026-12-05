@@ -24,6 +24,15 @@ Honest note from the WSL run: the pushdown query was **0.12x** (slower) on a
 2-core machine under WSL, despite pruning 95% of the tiles. The pushdown wins on
 I/O-bound stores, not necessarily on a warm 32 MiB in page cache.
 
+Re-run here (WSL, 2 cores, gcc 13.3): `32.0 MiB -> 22.17 MiB (69.29%)`,
+`Roundtrip memcmp==0: EXACT`, `Pruned=3891/4096 tiles`, `COUNT=84115 (EXACT)` --
+identical to the audit above. The pushdown speedup was **6.5x to 8.3x** over four
+runs (`Raw 34-40 ms vs XenoDB 4.3-6.2 ms`), not 0.12x: that earlier figure came
+from a loaded run. Speed is the only unstable column.
+
+The `miracles/` store is not runnable here: it needs the Linux shared library
+and the 12 GiB / 3.22B-row corpus.
+
 ## Build and run
 
 ```bash
