@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  xenodb-omega:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run S7 XENO-DB-OMEGA-OLAP (O3 + ASan/UBSan)
+        run: |
+          gcc -std=c99 -O3 -Wall -Wextra -Werror suite/test_topk_omega.c -o /tmp/test_topk_omega
+          /tmp/test_topk_omega
+          gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer suite/test_topk_omega.c -o /tmp/test_topk_omega_san
+          /tmp/test_topk_omega_san
+      - name: Build and run original suite/test_db.c
+        run: |
+          gcc -std=gnu99 -O2 -fopenmp suite/xenodb.c suite/test_db.c -lm -o /tmp/test_db_orig
+          /tmp/test_db_orig
+          rm -f sensors.xenodb
