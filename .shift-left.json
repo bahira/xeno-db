@@ -1,0 +1,16 @@
+{
+  "allow_binaries": [
+    "suite/sensors.xenodb"
+  ],
+  "c_syntax_checks": [
+    {
+      "file": "suite/test_topk_omega.c",
+      "flags": [
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror"
+      ]
+    }
+  ]
+}
