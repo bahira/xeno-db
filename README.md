@@ -119,6 +119,16 @@ Header-only C99 cross-model 256-byte trace store (`suite/plato_db.h`, tested in 
 - **J-55 Certified Pruned Dinkelbach ratio Top-1:** `lam=1.884922732` (**`diff=0.00e+00`** vs brute), `idx=2365 (== 2365)`, **`iters=2`**, **`88.28%` pruned**, negative denominator rejected (`rc = -2`).
 - **J-56 Dream-Logic rank-1 query exclusion:** **`trapped=8/8 -> recovered=8/8`**, `min |u_hat.u|=0.999687` (`0` key rebuilds).
 
+### DGX Spark CUDA (`S8-GPU PLATO-DB`, `suite/plato_db_cuda.cu`)
+
+Zero-dependency CUDA C++17 trace store on `cudaMallocManaged` coherent unified memory (`1` warp/tile AABB∩Ball pruning, `P8` Adjoint, `J-55` Dinkelbach, `J-56` Dream-Logic, scales `16k` parity → `262k`/`1M` traces):
+
+```bash
+git pull && bash suite/dgx_spark_bench.sh
+```
+
+CI compiles with real `nvcc` (`nvidia/cuda:12.4.0-devel-ubuntu22.04`) across `sm_80`, `sm_90`, and PTX `compute_90` (`.github/workflows/cuda-compile.yml`).
+
 ## XENO 13-Site Ecosystem Observatory
 
 | Repository | Layer | Live GitHub Pages |
