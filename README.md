@@ -111,6 +111,14 @@ Clean-room certified exact `TOP-K` branch-and-bound + CRC32C tile integrity (`su
 - Original `suite/test_db.c` (`32 MiB → 22.17 MiB`, 4-vCPU Xeon): **`1.52 ms` pushdown vs `27.19 ms` raw (`17.83×`) / `59.78 ms` decompress+scan (`39.20×`)**, warm avg `0.88 ms/query`.
 - Interactive Observatory page: **[bahira.github.io/xeno-db](https://bahira.github.io/xeno-db/)**.
 
+## S8 `PLATO-DB` (`2026-12-24`)
+
+Header-only C99 cross-model 256-byte trace store (`suite/plato_db.h`, tested in `suite/test_plato_db.c` with GCC `-std=c99 -O3 -Wall -Wextra -Werror` and ASan/UBSan on `x86_64` and `ubuntu-24.04-arm`):
+- **CRC32C tile integrity:** `0` errors clean, exact `1` error on 1-bit flip tamper rejection.
+- **Plato P8 Adjoint query (`s * Q * R^T`, full-rank `O(64)` rotation, `0` index rebuilds):** **`16/16` exact MIP & cluster** (unaligned control: `0/16`), **`99.61%` tiles pruned**.
+- **J-55 Certified Pruned Dinkelbach ratio Top-1:** `lam=1.884922732` (**`diff=0.00e+00`** vs brute), `idx=2365 (== 2365)`, **`iters=2`**, **`88.28%` pruned**, negative denominator rejected (`rc = -2`).
+- **J-56 Dream-Logic rank-1 query exclusion:** **`trapped=8/8 -> recovered=8/8`**, `min |u_hat.u|=0.999687` (`0` key rebuilds).
+
 ## XENO 13-Site Ecosystem Observatory
 
 | Repository | Layer | Live GitHub Pages |

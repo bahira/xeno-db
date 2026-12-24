@@ -11,6 +11,15 @@
         "-Wextra",
         "-Werror"
       ]
+    },
+    {
+      "file": "suite/test_plato_db.c",
+      "flags": [
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror"
+      ]
     }
   ]
 }
