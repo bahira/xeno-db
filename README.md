@@ -146,3 +146,17 @@ CI compiles with real `nvcc` (`nvidia/cuda:12.4.0-devel-ubuntu22.04`) across `sm
 | **[`bahira/xeno-jepa`](https://github.com/bahira/xeno-jepa)** | BF16 JEPA + `S4` block-SO(3) Lie transport + `S5` certified rollouts | **[bahira.github.io/xeno-jepa](https://bahira.github.io/xeno-jepa/)** |
 | **[`bahira/xeno-video`](https://github.com/bahira/xeno-video)** | Lossless screen-capture codec + `S6` CRC32C GF(2) tile self-healing | **[bahira.github.io/xeno-video](https://bahira.github.io/xeno-video/)** |
 | **[`bahira/xeno-db`](https://github.com/bahira/xeno-db)** | Compressed columnar OLAP + `S7` certified exact `TOP-K` + `S8 PLATO-DB` + CRC32C | **[bahira.github.io/xeno-db](https://bahira.github.io/xeno-db/)** |
+
+## Repeated on DGX Spark (GB10, aarch64, warm page cache)
+
+```
+[libxenodb.so Disk OLAP] 32.0 MiB -> 22.17 MiB (69.29%) | Roundtrip memcmp==0: EXACT
+  Query WHERE x>=64.0: Raw=5.70 ms vs XenoDB=1.56 ms (x3.65!) | Pruned=3891/4096 tiles | COUNT=84115 (EXACT)
+  Fair baseline: full decompress+scan=25.27 ms vs XenoDB=1.56 ms (x16.20) | COUNT=84115 (EXACT)
+  Repeat (persistent map): cold first=1.56 ms, warm avg=0.95 ms/query (x1.6) | COUNT=84115 (EXACT)
+  Cache invalidation (rewrite): COUNT=16777216 == 16777216, sum_err=0.00e+00 (OK)
+```
+
+With pages resident, the mmap page-fault penalty that made the 2-core WSL audit slow
+disappears: pushdown is 3.65x faster than raw scanning and 16.2x faster than full
+decompress+scan (warm persistent-map 0.95 ms/query).
