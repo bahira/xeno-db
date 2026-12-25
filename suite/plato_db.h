@@ -409,6 +409,179 @@ static inline int plato_db_query_dinkelbach(
     return 0;
 }
 
+static inline double plato_frob64(const double *A) {
+    double s = 0.0;
+    for (int i = 0; i < PLATO_DIM * PLATO_DIM; i++) s += A[i] * A[i];
+    return sqrt(s);
+}
+
+/* Gauss-Jordan matrix inverse with partial pivoting in FP64 (reentrant via caller workspace).
+ * ws must hold at least PLATO_DIM * (2 * PLATO_DIM) doubles. Returns 0 on success, -2 if singular. */
+static inline int plato_mat_inv64(const double *A, double *out, double *ws) {
+    const int n = PLATO_DIM;
+    const int stride = 2 * PLATO_DIM;
+    for (int i = 0; i < n; i++) {
+        double *row = ws + i * stride;
+        for (int j = 0; j < n; j++) row[j] = A[i * n + j];
+        for (int j = 0; j < n; j++) row[n + j] = (i == j) ? 1.0 : 0.0;
+    }
+    for (int c = 0; c < n; c++) {
+        int piv = c;
+        double best = fabs(ws[c * stride + c]);
+        for (int r = c + 1; r < n; r++) {
+            double v = fabs(ws[r * stride + c]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (best < 1e-14) return -2;
+        if (piv != c) {
+            double *rc = ws + c * stride;
+            double *rp = ws + piv * stride;
+            for (int j = 0; j < stride; j++) {
+                double t = rc[j]; rc[j] = rp[j]; rp[j] = t;
+            }
+        }
+        double *rc = ws + c * stride;
+        double inv = 1.0 / rc[c];
+        for (int j = 0; j < stride; j++) rc[j] *= inv;
+        for (int r = 0; r < n; r++) {
+            if (r == c) continue;
+            double *rr = ws + r * stride;
+            double f = rr[c];
+            if (f != 0.0) {
+                for (int j = 0; j < stride; j++) rr[j] -= f * rc[j];
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        const double *row = ws + i * stride;
+        for (int j = 0; j < n; j++) out[i * n + j] = row[n + j];
+    }
+    return 0;
+}
+
+/* Plato P8 orthogonal Procrustes fit via scaled Higham polar iteration in FP64 (reentrant).
+ * Solves min_{R in O(64), s > 0} ||s * A * R - B||_F where A = anchors_tgt, B = anchors_src.
+ * Convention matches plato_db_query_adjoint: if q_src = k_tgt * R, then scale * q_src * R^T
+ * recovers scale * k_tgt. Returns 0 on success, -1 on invalid args/OOM, -2 if degenerate. */
+static inline int plato_procrustes_fit(
+    const float *anchors_tgt, /* [n_anchors * PLATO_DIM] donor/target traces A */
+    const float *anchors_src, /* [n_anchors * PLATO_DIM] receiver/source traces B ~ s * A * R */
+    size_t n_anchors,
+    float *out_R_64x64,       /* row-major 64x64 orthogonal R matching plato_db_query_adjoint */
+    float *out_scale,         /* optional closed-form s = trace(R^T M) / ||A||_F^2 */
+    double *out_orth_err      /* optional ||R^T R - I||_F */
+) {
+    if (!anchors_tgt || !anchors_src || !out_R_64x64 || n_anchors < PLATO_DIM) return -1;
+
+    const int n = PLATO_DIM;
+    const size_t nn = (size_t)n * (size_t)n;
+    double *M = (double *)calloc(nn, sizeof(double));
+    double *R = (double *)malloc(nn * sizeof(double));
+    double *R_inv = (double *)malloc(nn * sizeof(double));
+    double *R_next = (double *)malloc(nn * sizeof(double));
+    double *ws = (double *)malloc(nn * 2u * sizeof(double));
+    if (!M || !R || !R_inv || !R_next || !ws) {
+        free(M); free(R); free(R_inv); free(R_next); free(ws);
+        return -1;
+    }
+
+    double normA2 = 0.0;
+    for (size_t a = 0; a < n_anchors; a++) {
+        const float *pa = anchors_tgt + a * (size_t)n;
+        const float *pb = anchors_src + a * (size_t)n;
+        for (int j = 0; j < n; j++) {
+            double aj = (double)pa[j];
+            normA2 += aj * aj;
+            double *m_row = M + j * n;
+            for (int i = 0; i < n; i++) {
+                m_row[i] += aj * (double)pb[i];
+            }
+        }
+    }
+
+    double m_frob = plato_frob64(M);
+    if (normA2 <= 1e-30 || m_frob <= 1e-30) {
+        free(M); free(R); free(R_inv); free(R_next); free(ws);
+        return -2;
+    }
+
+    for (size_t k = 0; k < nn; k++) R[k] = M[k] / m_frob;
+
+    for (int it = 0; it < 40; it++) {
+        if (plato_mat_inv64(R, R_inv, ws) != 0) {
+            free(M); free(R); free(R_inv); free(R_next); free(ws);
+            return -2;
+        }
+        double rf = plato_frob64(R);
+        double rif = plato_frob64(R_inv);
+        double gamma = (rf > 1e-30 && rif > 1e-30) ? sqrt(rif / rf) : 1.0;
+        if (gamma < 1e-4) gamma = 1e-4;
+        if (gamma > 1e4) gamma = 1e4;
+        double inv_gamma = 1.0 / gamma;
+
+        double diff2 = 0.0;
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                double nv = 0.5 * (gamma * R[i * n + j] + inv_gamma * R_inv[j * n + i]);
+                double d = nv - R[i * n + j];
+                R_next[i * n + j] = nv;
+                diff2 += d * d;
+            }
+        }
+        memcpy(R, R_next, nn * sizeof(double));
+        if (sqrt(diff2) <= 1e-13 * 8.0) break;
+    }
+
+    for (size_t k = 0; k < nn; k++) out_R_64x64[k] = (float)R[k];
+
+    if (out_scale) {
+        double tr = 0.0;
+        for (size_t k = 0; k < nn; k++) tr += R[k] * M[k];
+        *out_scale = (float)(tr / normA2);
+    }
+
+    if (out_orth_err) {
+        double oe2 = 0.0;
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                double s = 0.0;
+                for (int k = 0; k < n; k++) s += R[k * n + i] * R[k * n + j];
+                double d = s - ((i == j) ? 1.0 : 0.0);
+                oe2 += d * d;
+            }
+        }
+        *out_orth_err = sqrt(oe2);
+    }
+
+    free(M); free(R); free(R_inv); free(R_next); free(ws);
+    return 0;
+}
+
+/* Plato P8 boilerplate-dilution guard:
+ * Mean-pools semantic content tokens [0, seq_len - boilerplate_suffix_len) in FP64,
+ * preventing fixed trailing template suffixes from dominating tail_k pooling. */
+static inline int plato_strip_boilerplate_mean_pool(
+    const float *hidden_seq,       /* [seq_len * dim] */
+    size_t seq_len,
+    size_t dim,
+    size_t boilerplate_suffix_len, /* fixed trailing template tokens to exclude */
+    float *out_vec                 /* [dim] */
+) {
+    if (!hidden_seq || !out_vec || dim == 0 || seq_len == 0 || boilerplate_suffix_len >= seq_len) {
+        return -1;
+    }
+    size_t keep = seq_len - boilerplate_suffix_len;
+    double inv_keep = 1.0 / (double)keep;
+    for (size_t d = 0; d < dim; d++) {
+        double acc = 0.0;
+        for (size_t t = 0; t < keep; t++) {
+            acc += (double)hidden_seq[t * dim + d];
+        }
+        out_vec[d] = (float)(acc * inv_keep);
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -66,6 +66,8 @@ Header-only C99 cross-model 256-byte trace store tested in `suite/test_plato_db.
 - **Plato P8 Adjoint query (`s * Q * R^T`, full-rank `O(64)` rotation, `0` index rebuilds):** **`16/16` exact MIP & cluster** (unaligned control: `0/16`), **`99.61%` tiles pruned**.
 - **J-55 Certified Pruned Dinkelbach ratio Top-1:** `lam=1.884922732` (**`diff=0.00e+00`** vs brute), `idx=2365 (== 2365)`, **`iters=2`**, **`88.28%` pruned**, negative denominator rejected (`rc = -2`).
 - **J-56 Dream-Logic rank-1 query exclusion:** **`trapped=8/8 -> recovered=8/8`**, `min |u_hat.u|=0.999687` (`0` key rebuilds).
+- **P8 Higham polar Procrustes fit (`plato_procrustes_fit`):** reentrant FP64 scaled polar iteration recovering `(R, s)` (`s = trace(R^T M) / ||A||_F^2`, `orth_err < 1e-11`) directly matching `plato_db_query_adjoint`.
+- **P8 boilerplate-dilution guard (`plato_strip_boilerplate_mean_pool`):** excludes fixed trailing template tokens before mean-pooling, preventing the measured `tail_k=4` OOD collapse (`66.7% → 16.7%` Top-1).
 
 ### DGX Spark CUDA (`S8-GPU PLATO-DB`, `suite/plato_db_cuda.cu`)
 
