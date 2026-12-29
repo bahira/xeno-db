@@ -36,15 +36,17 @@ static double rnorm(void) {
     return sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * ru01());
 }
 
-static void brute_quad(
+static void brute_quad_ex(
     const float *keys, int n, int dim,
     const float *q, double c_num,
     const float *M, int r, double c_den,
+    const unsigned char *excluded,
     int *out_idx, double *out_ratio
 ) {
-    int bi = 0;
+    int bi = -1;
     double br = -DBL_MAX;
     for (int t = 0; t < n; t++) {
+        if (excluded && excluded[t]) continue;
         const float *k = keys + (size_t)t * (size_t)dim;
         double nm = c_num;
         for (int d = 0; d < dim; d++) nm += (double)q[d] * (double)k[d];
@@ -56,13 +58,22 @@ static void brute_quad(
             dn += dt * dt;
         }
         double ratio = nm / dn;
-        if (ratio > br) {
+        if (bi < 0 || ratio > br) {
             br = ratio;
             bi = t;
         }
     }
     *out_idx = bi;
     *out_ratio = br;
+}
+
+static void brute_quad(
+    const float *keys, int n, int dim,
+    const float *q, double c_num,
+    const float *M, int r, double c_den,
+    int *out_idx, double *out_ratio
+) {
+    brute_quad_ex(keys, n, dim, q, c_num, M, r, c_den, NULL, out_idx, out_ratio);
 }
 
 int main(void) {
@@ -122,12 +133,18 @@ int main(void) {
         CHECK(plato_quad_mmr_topk(&idx, Q, 4, 0.05, PLATO_QUAD_LB_DISK_SVD, picked, ratios, &mmr_blks) == 0, "MMR-4");
 
         float M_sel[4 * 32];
+        unsigned char *mmr_ex = (unsigned char *)calloc((size_t)N, sizeof(unsigned char));
+        CHECK(mmr_ex != NULL, "calloc mmr_ex");
         double mmr_red = 0.0, rep_red = 0.0;
         for (int step = 0; step < 4; step++) {
             int bi = -1;
             double br = 0.0;
-            brute_quad(W, N, D, Q, 0.0, M_sel, step, 0.05, &bi, &br);
+            brute_quad_ex(W, N, D, Q, 0.0, M_sel, step, 0.05, mmr_ex, &bi, &br);
             CHECK(picked[step] == bi && fabs(ratios[step] - br) < 1e-10, "MMR step matches BF oracle");
+            for (int prev = 0; prev < step; prev++) {
+                CHECK(picked[step] != picked[prev], "MMR picks must be pairwise distinct");
+            }
+            mmr_ex[picked[step]] = 1u;
             if (step > 0) {
                 for (int r = 0; r < step; r++) {
                     double d1 = 0.0, d2 = 0.0;
@@ -144,8 +161,21 @@ int main(void) {
             float inv = 1.0f / (float)sqrt(n2 + 1e-12);
             for (int d = 0; d < D; d++) M_sel[step * D + d] = W[(size_t)picked[step] * (size_t)D + (size_t)d] * inv;
         }
+        /* Whole winning block excluded & all-keys-excluded checks */
+        memset(mmr_ex, 0, (size_t)N);
+        int win_blk = picked[0] / BS;
+        for (int t = win_blk * BS; t < (win_blk + 1) * BS && t < N; t++) mmr_ex[t] = 1u;
+        PlatoQuadResult r_excl;
+        int bi_ex = -1; double br_ex = 0.0;
+        brute_quad_ex(W, N, D, Q, 0.0, M, 0, 0.05, mmr_ex, &bi_ex, &br_ex);
+        CHECK(plato_quad_dinkelbach_ex(&idx, Q, 0.0, 0, NULL, 0.05, PLATO_QUAD_LB_DISK_SVD, 24, mmr_ex, &r_excl) == 0, "warm block excluded ok");
+        CHECK(r_excl.best_idx == bi_ex && fabs(r_excl.best_ratio - br_ex) < 1e-10, "warm block excluded exact");
+        memset(mmr_ex, 1, (size_t)N);
+        CHECK(plato_quad_dinkelbach_ex(&idx, Q, 0.0, 0, NULL, 0.05, PLATO_QUAD_LB_DISK_SVD, 24, mmr_ex, &r_excl) == -1, "all excluded rejected");
+        free(mmr_ex);
+
         CHECK(mmr_red < rep_red, "MMR redundancy strictly lower than repeat top-1");
-        printf("[PASS] 2. Exact MMR-4 (0 rebuild): picked=[%d,%d,%d,%d] | red=%.5f < repeat=%.5f | blks=%llu\n",
+        printf("[PASS] 2. Exact MMR-4 (0 rebuild, distinct): picked=[%d,%d,%d,%d] | red=%.5f < repeat=%.5f | blks=%llu\n",
                picked[0], picked[1], picked[2], picked[3], mmr_red, rep_red, (unsigned long long)mmr_blks);
 
         /* 4. Edge cases & error guards */
@@ -181,7 +211,7 @@ int main(void) {
         plato_quad_index_free(&idx);
         free(W);
         free(M);
-        printf("[PASS] 4. Edge cases: neg_ratio exact, r=1/2/33 exact, NULL & c_den<=0 guards OK\n");
+        printf("[PASS] 4. Edge cases: neg_ratio exact, r=1/2/33 exact, NULL/c_den/exclusion guards OK\n");
     }
 
     /* 3. Zero-rebuild 64-D PlatoDB adapter (N=4096, 64 clusters x 64 traces) */
@@ -232,16 +262,23 @@ int main(void) {
         uint64_t mmr_blks = 0;
         CHECK(plato_db_query_mmr_topk(&db, Q, 4, 0.5, PLATO_QUAD_LB_COMBINED, picked, ratios, &mmr_blks) == 0, "platodb mmr");
         float M_sel[4 * PLATO_DIM];
+        unsigned char *db_ex = (unsigned char *)calloc(N, sizeof(unsigned char));
+        CHECK(db_ex != NULL, "calloc db_ex");
         for (int step = 0; step < 4; step++) {
             int bi = -1; double br = 0.0;
-            brute_quad(traces, (int)N, PLATO_DIM, Q, 0.0, M_sel, step, 0.5, &bi, &br);
+            brute_quad_ex(traces, (int)N, PLATO_DIM, Q, 0.0, M_sel, step, 0.5, db_ex, &bi, &br);
             CHECK(picked[step] == bi && fabs(ratios[step] - br) < 1e-10, "platodb mmr exact");
+            for (int prev = 0; prev < step; prev++) {
+                CHECK(picked[step] != picked[prev], "platodb MMR picks must be pairwise distinct");
+            }
+            db_ex[picked[step]] = 1u;
             double n2 = 0.0;
             for (int d = 0; d < PLATO_DIM; d++) n2 += (double)traces[(size_t)picked[step] * PLATO_DIM + (size_t)d] * (double)traces[(size_t)picked[step] * PLATO_DIM + (size_t)d];
             float inv = 1.0f / (float)sqrt(n2 + 1e-12);
             for (int d = 0; d < PLATO_DIM; d++) M_sel[step * PLATO_DIM + d] = traces[(size_t)picked[step] * PLATO_DIM + (size_t)d] * inv;
         }
-        printf("[PASS] 3. PlatoDB 64-D zero-rebuild adapter: rank-6 exact (%.2f%% pruned), MMR-4 exact=[%d,%d,%d,%d]\n",
+        free(db_ex);
+        printf("[PASS] 3. PlatoDB 64-D zero-rebuild adapter: rank-6 exact (%.2f%% pruned), MMR-4 distinct exact=[%d,%d,%d,%d]\n",
                pruned_pct, picked[0], picked[1], picked[2], picked[3]);
 
         plato_db_free(&db);

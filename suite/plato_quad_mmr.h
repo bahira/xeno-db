@@ -322,6 +322,7 @@ static inline int plato_quad_dinkelbach_raw(
     double c_den,
     PlatoQuadLbMode mode,
     int max_iters,
+    const unsigned char *excluded,
     PlatoQuadResult *out_res
 ) {
     if (!keys || !q_num || !out_res || n <= 0 || dim <= 0 || nb <= 0 ||
@@ -369,7 +370,7 @@ static inline int plato_quad_dinkelbach_raw(
     for (int d = 0; d < dim; d++) normA += (double)q_num[d] * (double)q_num[d];
     normA = sqrt(normA);
 
-    int warm_b = 0;
+    int warm_b = -1;
     double best_dm = -DBL_MAX;
     for (int b = 0; b < nb; b++) {
         const float *L = blk_L_arr[b];
@@ -378,7 +379,15 @@ static inline int plato_quad_dinkelbach_raw(
         double R = blk_R_arr[b];
         double dm = 0.0;
         for (int d = 0; d < dim; d++) dm += (double)q_num[d] * (double)mu[d];
-        if (dm > best_dm) {
+        int has_valid = 0;
+        if (!excluded) {
+            has_valid = (blk_start_arr[b] < blk_end_arr[b]);
+        } else {
+            for (size_t t = blk_start_arr[b]; t < blk_end_arr[b]; t++) {
+                if (!excluded[t]) { has_valid = 1; break; }
+            }
+        }
+        if (has_valid && dm > best_dm) {
             best_dm = dm;
             warm_b = b;
         }
@@ -390,7 +399,17 @@ static inline int plato_quad_dinkelbach_raw(
             L, U, mu, R, dim, n_terms, terms, row_norms, smax, mode) + c_den;
     }
 
+    if (warm_b < 0) {
+        free(row_norms); free(smax); free(ubA); free(penLB); free(ord);
+        return -1;
+    }
+
     size_t t_init = blk_start_arr[warm_b];
+    if (excluded) {
+        for (size_t t = blk_start_arr[warm_b]; t < blk_end_arr[warm_b]; t++) {
+            if (!excluded[t]) { t_init = t; break; }
+        }
+    }
     const float *k0 = keys + t_init * (size_t)dim;
     double num0 = c_num, den0 = c_den;
     for (int d = 0; d < dim; d++) num0 += (double)q_num[d] * (double)k0[d];
@@ -417,15 +436,17 @@ static inline int plato_quad_dinkelbach_raw(
         qsort(ord, (size_t)nb, sizeof(PlatoQuadOrd), plato_quad_cmp_desc);
 
         double best_sc = -DBL_MAX;
+        int found_valid = 0;
         int iter_idx = best_idx;
         double iter_num = best_num, iter_den = best_den;
         for (int i = 0; i < nb; i++) {
-            if (lam >= 0.0 && ord[i].ub < best_sc) break;
+            if (lam >= 0.0 && found_valid && ord[i].ub < best_sc) break;
             int b = ord[i].blk;
             opened++;
             size_t t0 = blk_start_arr[b];
             size_t t1 = blk_end_arr[b];
             for (size_t t = t0; t < t1; t++) {
+                if (excluded && excluded[t]) continue;
                 const float *k = keys + t * (size_t)dim;
                 double nm = c_num;
                 for (int d = 0; d < dim; d++) nm += (double)q_num[d] * (double)k[d];
@@ -439,13 +460,18 @@ static inline int plato_quad_dinkelbach_raw(
                     }
                 }
                 double sc = nm - lam * dn;
-                if (sc > best_sc) {
+                if (!found_valid || sc > best_sc) {
+                    found_valid = 1;
                     best_sc = sc;
                     iter_idx = (int)t;
                     iter_num = nm;
                     iter_den = dn;
                 }
             }
+        }
+        if (!found_valid) {
+            free(row_norms); free(smax); free(ubA); free(penLB); free(ord);
+            return -1;
         }
         double nlam = iter_num / iter_den;
         best_idx = iter_idx;
@@ -475,13 +501,14 @@ static inline int plato_quad_dinkelbach_raw(
     return 0;
 }
 
-static inline int plato_quad_dinkelbach(
+static inline int plato_quad_dinkelbach_ex(
     const PlatoQuadIndex *idx,
     const float *q_num, double c_num,
     int n_terms, const PlatoQuadTerm *terms,
     double c_den,
     PlatoQuadLbMode mode,
     int max_iters,
+    const unsigned char *excluded,
     PlatoQuadResult *out_res
 ) {
     if (!idx || !idx->keys || idx->n <= 0 || idx->dim <= 0 || idx->n_blocks <= 0) return -1;
@@ -507,9 +534,22 @@ static inline int plato_quad_dinkelbach(
     }
     int rc = plato_quad_dinkelbach_raw(
         idx->keys, idx->n, idx->dim, nb, L, U, mu, idx->blk_R, st, en,
-        q_num, c_num, n_terms, terms, c_den, mode, max_iters, out_res);
+        q_num, c_num, n_terms, terms, c_den, mode, max_iters, excluded, out_res);
     free((void *)L); free((void *)U); free((void *)mu); free(st); free(en);
     return rc;
+}
+
+static inline int plato_quad_dinkelbach(
+    const PlatoQuadIndex *idx,
+    const float *q_num, double c_num,
+    int n_terms, const PlatoQuadTerm *terms,
+    double c_den,
+    PlatoQuadLbMode mode,
+    int max_iters,
+    PlatoQuadResult *out_res
+) {
+    return plato_quad_dinkelbach_ex(
+        idx, q_num, c_num, n_terms, terms, c_den, mode, max_iters, NULL, out_res);
 }
 
 static inline int plato_quad_mmr_topk(
@@ -527,20 +567,27 @@ static inline int plato_quad_mmr_topk(
 
     int dim = idx->dim;
     float *M_sel = (float *)malloc((size_t)k * (size_t)dim * sizeof(float));
-    if (!M_sel) return -1;
+    unsigned char *excluded = (unsigned char *)calloc((size_t)idx->n, sizeof(unsigned char));
+    if (!M_sel || !excluded) {
+        free(M_sel);
+        free(excluded);
+        return -1;
+    }
 
     uint64_t total_opened = 0;
     for (int step = 0; step < k; step++) {
         PlatoQuadTerm rterm = { step, M_sel };
         PlatoQuadResult mr;
-        int rc = plato_quad_dinkelbach(
+        int rc = plato_quad_dinkelbach_ex(
             idx, q_num, 0.0,
             step > 0 ? 1 : 0, step > 0 ? &rterm : NULL,
-            c_den, mode, 24, &mr);
+            c_den, mode, 24, excluded, &mr);
         if (rc != 0) {
+            free(excluded);
             free(M_sel);
             return rc;
         }
+        excluded[mr.best_idx] = 1u;
         out_indices[step] = mr.best_idx;
         if (out_ratios) out_ratios[step] = mr.best_ratio;
         total_opened += mr.blocks_opened;
@@ -553,18 +600,20 @@ static inline int plato_quad_mmr_topk(
     }
 
     if (out_blocks_opened) *out_blocks_opened = total_opened;
+    free(excluded);
     free(M_sel);
     return 0;
 }
 
 /* Zero-rebuild adapter directly over an existing 64-D PlatoDB (0 copies of traces). */
-static inline int plato_db_query_quad_dinkelbach(
+static inline int plato_db_query_quad_dinkelbach_ex(
     const PlatoDB *db,
     const float q_num[PLATO_DIM], double c_num,
     int n_terms, const PlatoQuadTerm *terms,
     double c_den,
     PlatoQuadLbMode mode,
     int max_iters,
+    const unsigned char *excluded,
     PlatoQuadResult *out_res
 ) {
     if (!db || !db->traces || !db->tiles || db->n_traces == 0 || db->n_tiles == 0) return -1;
@@ -589,9 +638,22 @@ static inline int plato_db_query_quad_dinkelbach(
     }
     int rc = plato_quad_dinkelbach_raw(
         db->traces, (int)db->n_traces, PLATO_DIM, nb, L, U, mu, R, st, en,
-        q_num, c_num, n_terms, terms, c_den, mode, max_iters, out_res);
+        q_num, c_num, n_terms, terms, c_den, mode, max_iters, excluded, out_res);
     free((void *)L); free((void *)U); free((void *)mu); free(R); free(st); free(en);
     return rc;
+}
+
+static inline int plato_db_query_quad_dinkelbach(
+    const PlatoDB *db,
+    const float q_num[PLATO_DIM], double c_num,
+    int n_terms, const PlatoQuadTerm *terms,
+    double c_den,
+    PlatoQuadLbMode mode,
+    int max_iters,
+    PlatoQuadResult *out_res
+) {
+    return plato_db_query_quad_dinkelbach_ex(
+        db, q_num, c_num, n_terms, terms, c_den, mode, max_iters, NULL, out_res);
 }
 
 static inline int plato_db_query_mmr_topk(
@@ -608,20 +670,27 @@ static inline int plato_db_query_mmr_topk(
     if (c_den <= 0.0) return -2;
 
     float *M_sel = (float *)malloc((size_t)k * (size_t)PLATO_DIM * sizeof(float));
-    if (!M_sel) return -1;
+    unsigned char *excluded = (unsigned char *)calloc(db->n_traces, sizeof(unsigned char));
+    if (!M_sel || !excluded) {
+        free(M_sel);
+        free(excluded);
+        return -1;
+    }
 
     uint64_t total_opened = 0;
     for (int step = 0; step < k; step++) {
         PlatoQuadTerm rterm = { step, M_sel };
         PlatoQuadResult mr;
-        int rc = plato_db_query_quad_dinkelbach(
+        int rc = plato_db_query_quad_dinkelbach_ex(
             db, q_num, 0.0,
             step > 0 ? 1 : 0, step > 0 ? &rterm : NULL,
-            c_den, mode, 24, &mr);
+            c_den, mode, 24, excluded, &mr);
         if (rc != 0) {
+            free(excluded);
             free(M_sel);
             return rc;
         }
+        excluded[mr.best_idx] = 1u;
         out_indices[step] = mr.best_idx;
         if (out_ratios) out_ratios[step] = mr.best_ratio;
         total_opened += mr.blocks_opened;
@@ -634,6 +703,7 @@ static inline int plato_db_query_mmr_topk(
     }
 
     if (out_blocks_opened) *out_blocks_opened = total_opened;
+    free(excluded);
     free(M_sel);
     return 0;
 }
