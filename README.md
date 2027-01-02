@@ -47,7 +47,7 @@ flowchart LR
 | **DGX Spark (`GB10`, aarch64, warm cache)** | `32.0 MiB` → **`22.17 MiB` (`69.29%`)** | `3891/4096` tiles pruned, `COUNT=84115 (EXACT)`, `memcmp==0`, invalidation `16777216 == 16777216` (`sum_err=0.00e+00`) | Raw `5.70 ms` vs XenoDB **`1.56 ms` (`3.65×`)**; decompress+scan `25.27 ms` (**`16.20×`**); warm avg **`0.95 ms/query`** |
 | **4-vCPU Xeon (`suite/test_db.c`)** | `32 MiB` → **`22.17 MiB` (`69.29%`)** | `EXACT` | Pushdown **`1.52 ms`** vs raw `27.19 ms` (`17.83×`) / decompress+scan `59.78 ms` (`39.20×`), warm avg `0.88 ms/query` |
 | **WSL 2-core (gcc 13.3, `test_db`)** | `32.0 MiB` → **`22.17 MiB` (`69.29%`)** | `3891/4096` tiles pruned, `COUNT=84115 (EXACT)`, `ASan/UBSan/LSan` exit `0` | **Negative/cache-bound note**: cold `mmap` page faults `250–390 ms` (`MAP_POPULATE` `225–287 ms`; `pread` `200 ms`) gave `0.12×`–`0.37×` vs warm RAM array (`Raw 21–28 ms vs XenoDB 72–132 ms`) and `0.81×–4.5×` vs decompress+scan. Persistent mapping cache cut repeat queries from `268–556 ms` cold to **`11–14 ms/query` (`21×–40×`)**. |
-| **Real `sklearn` BreastCancer 4M rows (`run_real_corpus.py` part 1)** | **`69.29%`** | `WHERE mean_area >= 1500`: `COUNT=98418`, `sum_err=0` vs Pandas | XenoDB `10.57 ms` vs Pandas `13.34 ms` (single run; parts 2–3 require `xenofs_pack_unified4k_bf16` + `libpython3.11.so`, absent here) |
+| **Real `sklearn` BreastCancer 4M rows (`run_real_corpus.py` part 1)** | **`69.29%`** | `WHERE mean_area >= 1500`: `COUNT=98418`, `sum_err=0` vs Pandas | XenoDB `10.57 ms` vs Pandas `13.34 ms` (single run; parts 2–3 now use `libxenodb.so` `XDB2` + portable `sysconfig`/`sys.executable` lookup) |
 
 ## S7 `XENO-DB-OMEGA-OLAP` (`2026-12-21`) & S8 `PLATO-DB` (`2026-12-24`)
 
@@ -88,7 +88,7 @@ gcc -O3 -mavx2 -mbmi2 -mfma -ffp-contract=off -fopenmp -I. test_db.c xenodb.c -l
 
 - Linux/POSIX only (`mmap`, `open`) for `suite/xenodb.c`; the Python demo needs the built shared library (`libxenodb.so` / `xenodb.dll`).
 - Pushdown speed is workload-, cache-, and core-count dependent: on 2-core WSL cold `mmap`, page faults (`~50 µs/page`) dominate and can make one-shot queries slower than scanning a RAM-resident array (`0.12×–0.37×`). Byte counts (ratio, `COUNT`, pruning) are stable; timings are not.
-- `run_real_corpus.py` parts 2–3 require `xenofs_pack_unified4k_bf16` and `libpython3.11.so`, which are not bundled in this repository.
+- `run_real_corpus.py` auto-builds `libxenodb.so` (`XDB2`) in a temporary directory using `gcc` and requires `numpy` (plus `pandas`/`scikit-learn` for part 1); part 3 uses `sysconfig`/`sys.executable` instead of a hardcoded `libpython3.11.so`.
 - Earlier conflicting WSL `6.5×–8.3×` vs `0.12×` timings did not reproduce together and are kept flagged as unstable.
 
 ## XENO 20-Site Ecosystem Observatory
