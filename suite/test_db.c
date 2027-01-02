@@ -16,6 +16,7 @@ static inline uint64_t splitmix64(uint64_t x) {
 int main(void) {
     const size_t N = 16ULL * 1024 * 1024; // 16.77M rows (32.0 MiB BF16)
     uint16_t* col = malloc(N * 2);
+    if (!col) return 1;
     uint64_t rng = 0x1122334455667788ULL;
     for (size_t i = 0; i < N; i++) {
         rng = splitmix64(rng);
@@ -30,12 +31,13 @@ int main(void) {
     }
 
     const char* db_path = "sensors.xenodb";
-    xenodb_write_bf16(db_path, col, N);
+    if (xenodb_write_bf16(db_path, col, N) != 0) { free(col); return 1; }
 
     // Verify lossless roundtrip memcmp == 0!
     uint16_t* rec = malloc(N * 2); size_t out_n = 0;
+    if (!rec) { free(col); return 1; }
     double tra0 = now_s();
-    xenodb_read_all_bf16(db_path, rec, N, &out_n);
+    if (xenodb_read_all_bf16(db_path, rec, N, &out_n) != 0) { free(col); free(rec); return 1; }
     int ok_rt = (out_n == N && memcmp(col, rec, N * 2) == 0);
     // Fair baseline for pushdown: decompress everything, then scan.
     uint64_t ra_cnt = 0; double ra_sum = 0.0;
@@ -54,10 +56,14 @@ int main(void) {
     // XenoDB Zero-Decompression Pushdown Query
     XenoDbStats st;
     double t1 = now_s();
-    xenodb_query_ge(db_path, 64.0f, &st);
+    if (xenodb_query_ge(db_path, 64.0f, &st) != 0) { free(col); free(rec); return 1; }
     double dt_xdb = now_s() - t1;
 
-    FILE* fp = fopen(db_path, "rb"); fseek(fp, 0, SEEK_END); long fsz = ftell(fp); fclose(fp);
+    FILE* fp = fopen(db_path, "rb");
+    if (!fp || fseek(fp, 0, SEEK_END) != 0) { if (fp) fclose(fp); free(col); free(rec); return 1; }
+    long fsz = ftell(fp);
+    fclose(fp);
+    if (fsz <= 0) { free(col); free(rec); return 1; }
     int ok_q = (st.count == gt_cnt && fabs(st.sum - gt_sum) < 1e-6);
     int ok_ra = (ra_cnt == gt_cnt && fabs(ra_sum - gt_sum) < 1e-6);
     printf("[libxenodb.so Disk OLAP] 32.0 MiB -> %.2f MiB (%.2f%%) | Roundtrip memcmp==0: %s\n",
@@ -71,20 +77,24 @@ int main(void) {
     // Amortized: the first query maps the store (cold page faults); later ones
     // reuse the persistent mapping and only pay the per-tile decode.
     XenoDbStats st2; double tw = now_s();
-    for (int r = 0; r < 50; r++) xenodb_query_ge(db_path, 64.0f, &st2);
+    for (int r = 0; r < 50; r++) {
+        if (xenodb_query_ge(db_path, 64.0f, &st2) != 0) { free(col); free(rec); return 1; }
+    }
     double dt_warm = (now_s() - tw) / 50;
     int ok_w = (st2.count == gt_cnt && fabs(st2.sum - gt_sum) < 1e-6);
     printf("  Repeat (persistent map): cold first=%.2f ms, warm avg=%.2f ms/query (x%.1f) | COUNT=%llu (%s)\n",
            dt_xdb*1e3, dt_warm*1e3, dt_xdb/dt_warm, (unsigned long long)st2.count, ok_w ? "EXACT" : "FAIL");
 
     // Cache invalidation: rewrite the store with different data and query again.
-    // If the persistent mapping were stale, COUNT would stay %llu instead of the new one.
+    // If the persistent mapping were stale, COUNT would stay the old one.
     uint16_t* col2 = malloc(N * 2);
+    if (!col2) { free(col); free(rec); return 1; }
     for (size_t i = 0; i < N; i++) col2[i] = (uint16_t)(f2u(200.0f + (float)(i & 0x3F)) >> 16); // all >= 64
-    xenodb_write_bf16(db_path, col2, N);
+    if (xenodb_write_bf16(db_path, col2, N) != 0) { free(col2); free(col); free(rec); return 1; }
     uint64_t gt2 = 0; double gs2 = 0.0;
     for (size_t i = 0; i < N; i++) { float vf = u2f((uint32_t)col2[i] << 16); if (vf >= 64.0f) { gt2++; gs2 += (double)vf; } }
-    XenoDbStats st3; xenodb_query_ge(db_path, 64.0f, &st3);
+    XenoDbStats st3;
+    if (xenodb_query_ge(db_path, 64.0f, &st3) != 0) { free(col2); free(col); free(rec); return 1; }
     int ok_inv = (st3.count == gt2 && fabs(st3.sum - gs2) < 1e-3);
     printf("  Cache invalidation (rewrite): COUNT=%llu == %llu, sum_err=%.2e (%s)\n",
            (unsigned long long)st3.count, (unsigned long long)gt2, fabs(st3.sum - gs2), ok_inv ? "OK" : "STALE");
