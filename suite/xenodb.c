@@ -129,18 +129,65 @@ static int xdb_validate_file(const uint8_t* map, size_t msize, XdbHeader* out_hd
     return 0;
 }
 
+static int xdb_fsync_parent_dir(const char* path) {
+    const char* slash = strrchr(path, '/');
+    char dirbuf[4096];
+    const char* dir = ".";
+    if (slash) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen == 0) {
+            dir = "/";
+        } else if (dlen < sizeof(dirbuf)) {
+            memcpy(dirbuf, path, dlen);
+            dirbuf[dlen] = '\0';
+            dir = dirbuf;
+        } else {
+            return -1;
+        }
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd);
+    if (close(dfd) != 0) rc = -1;
+    return rc;
+}
+
+static int xdb_make_temp_path(const char* path, char* tmp_path, size_t cap) {
+    const char* slash = strrchr(path, '/');
+    int n;
+    if (!slash) {
+        n = snprintf(tmp_path, cap, ".xenodb.tmp.XXXXXX");
+    } else if (slash == path) {
+        n = snprintf(tmp_path, cap, "/.xenodb.tmp.XXXXXX");
+    } else {
+        int dlen = (int)(slash - path);
+        n = snprintf(tmp_path, cap, "%.*s/.xenodb.tmp.XXXXXX", dlen, path);
+    }
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
 int xenodb_write_bf16(const char* path, const uint16_t* col, size_t n_rows) {
-    if (!path || (!col && n_rows > 0)) return -1;
+    if (!path || path[0] == '\0' || (!col && n_rows > 0)) return -1;
     uint64_t n_tiles64 = n_rows ? (((uint64_t)n_rows - 1ULL) / XDB_TILE_ROWS + 1ULL) : 0ULL;
     if (n_tiles64 > UINT32_MAX) return -1;
     uint32_t n_tiles = (uint32_t)n_tiles64;
 
-    FILE* f = fopen(path, "wb");
-    if (!f) return -1;
+    char tmp_path[4096];
+    if (xdb_make_temp_path(path, tmp_path, sizeof(tmp_path)) != 0) return -1;
+    int tfd = mkstemp(tmp_path);
+    if (tfd < 0) return -1;
+
+    FILE* f = fdopen(tfd, "w+b");
+    if (!f) {
+        close(tfd);
+        unlink(tmp_path);
+        return -1;
+    }
 
     XdbTileDir* dir = NULL;
     uint8_t* tile_buf = NULL;
     int rc = -1;
+    int renamed = 0;
 
     XdbHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -275,12 +322,17 @@ int xenodb_write_bf16(const char* path, const uint16_t* col, size_t n_rows) {
     }
 
     if (fflush(f) != 0) goto cleanup;
+    if (fsync(fileno(f)) != 0) goto cleanup;
     if (fclose(f) != 0) { f = NULL; goto cleanup; }
     f = NULL;
+    if (rename(tmp_path, path) != 0) goto cleanup;
+    renamed = 1;
+    if (xdb_fsync_parent_dir(path) != 0) goto cleanup;
     rc = 0;
 
 cleanup:
     if (f) fclose(f);
+    if (!renamed) unlink(tmp_path);
     free(dir);
     free(tile_buf);
     return rc;

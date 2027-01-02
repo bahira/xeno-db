@@ -38,11 +38,14 @@ typedef struct {
 } PlatoTile;
 
 typedef struct {
-    const float *traces; /* borrowed or owned pointer to n_traces * PLATO_DIM floats (256 B/trace) */
+    const float *traces; /* borrowed, heap-owned, or mmap-backed pointer to n_traces * PLATO_DIM floats (256 B/trace) */
     size_t n_traces;
     size_t n_tiles;
     PlatoTile *tiles;
     int owns_traces;
+    void *mmap_base;
+    size_t mmap_len;
+    void (*unmap_fn)(void *base, size_t len);
 } PlatoDB;
 
 typedef struct {
@@ -56,6 +59,28 @@ typedef struct {
     size_t tile_id;
     double ub;
 } PlatoTileCand;
+
+static inline uint32_t plato_crc32c_update(uint32_t crc, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1) ^ (XDB_OMEGA_CRC32C_POLY & mask);
+        }
+    }
+    return crc;
+}
+
+static inline uint32_t plato_crc32c(const void *data, size_t len) {
+    return ~plato_crc32c_update(0xFFFFFFFFu, data, len);
+}
+
+static inline int plato_mul_overflow(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > ((size_t)-1) / a) return 1;
+    *out = a * b;
+    return 0;
+}
 
 static inline int plato_cmp_tile_desc(const void *a, const void *b) {
     const PlatoTileCand *xa = (const PlatoTileCand *)a;
@@ -79,7 +104,13 @@ static inline double plato_norm64(const float *a) {
 
 static inline int plato_db_build(float *traces, size_t n_traces, int take_ownership, PlatoDB *db) {
     if (!traces || n_traces == 0 || !db) return -1;
-    size_t n_tiles = (n_traces + PLATO_TILE - 1u) / PLATO_TILE;
+    size_t trace_bytes = 0;
+    if (plato_mul_overflow(n_traces, (size_t)PLATO_DIM * sizeof(float), &trace_bytes)) return -1;
+    (void)trace_bytes;
+    size_t n_tiles = (n_traces - 1u) / PLATO_TILE + 1u;
+    size_t tiles_bytes = 0;
+    if (plato_mul_overflow(n_tiles, sizeof(PlatoTile), &tiles_bytes)) return -1;
+    (void)tiles_bytes;
     PlatoTile *tiles = (PlatoTile *)calloc(n_tiles, sizeof(PlatoTile));
     if (!tiles) return -1;
 
@@ -134,18 +165,28 @@ static inline int plato_db_build(float *traces, size_t n_traces, int take_owners
     db->n_tiles = n_tiles;
     db->tiles = tiles;
     db->owns_traces = take_ownership;
+    db->mmap_base = NULL;
+    db->mmap_len = 0;
+    db->unmap_fn = NULL;
     return 0;
 }
 
 static inline void plato_db_free(PlatoDB *db) {
     if (!db) return;
     free(db->tiles);
-    if (db->owns_traces) free((void *)db->traces);
+    if (db->unmap_fn && db->mmap_base) {
+        db->unmap_fn(db->mmap_base, db->mmap_len);
+    } else if (db->owns_traces) {
+        free((void *)db->traces);
+    }
     db->tiles = NULL;
     db->traces = NULL;
     db->n_traces = 0;
     db->n_tiles = 0;
     db->owns_traces = 0;
+    db->mmap_base = NULL;
+    db->mmap_len = 0;
+    db->unmap_fn = NULL;
 }
 
 static inline size_t plato_db_verify_crc(const PlatoDB *db) {
@@ -188,7 +229,8 @@ static inline int plato_db_query_topk(
     float *out_scores,
     PlatoStats *stats
 ) {
-    if (!db || !q || k == 0 || !out_idx || !out_scores) return -1;
+    if (!db || !db->traces || !db->tiles || db->n_traces == 0 || db->n_tiles == 0 ||
+        !q || k == 0 || !out_idx || !out_scores) return -1;
     if (k > db->n_traces) k = db->n_traces;
 
     PlatoTileCand *cands = (PlatoTileCand *)malloc(db->n_tiles * sizeof(PlatoTileCand));
@@ -582,8 +624,650 @@ static inline int plato_strip_boilerplate_mean_pool(
     return 0;
 }
 
+/* ---- Atomic .platodb v1 persistence + CRC32C WAL + flock mmap/writer isolation ----
+ * Wire format (little-endian, 64-byte aligned traces section for zero-copy mmap):
+ *   [0..64)                    PlatoDbFileHeader (magic "PLATODB1", wal_seq, CRCs)
+ *   [64..traces_offset)        PlatoDbDiskTile[n_tiles] (800 B each) + 0-pad to 64 B
+ *   [traces_offset..file_size) float traces[n_traces * PLATO_DIM] (256 B/trace)
+ *
+ * Define _GNU_SOURCE or _DEFAULT_SOURCE before the first #include to enable POSIX
+ * persistence, WAL, and mmap helpers while keeping core C99 builds strictly portable.
+ */
+#define PLATO_DB_FILE_MAGIC   "PLATODB1"
+#define PLATO_DB_FILE_VERSION 1u
+#define PLATO_WAL_MAGIC       "PLW1"
+#define PLATO_WAL_OP_APPEND_TRACE 1u
+#define PLATO_WAL_OP_UPDATE_TRACE 2u
+
+typedef struct {
+    uint8_t  magic[8];
+    uint32_t version;
+    uint32_t dim;
+    uint32_t tile_rows;
+    uint32_t flags;
+    uint64_t n_traces;
+    uint64_t wal_seq;
+    uint64_t tiles_offset;
+    uint64_t traces_offset;
+    uint32_t payload_crc32c;
+    uint32_t header_crc32c;
+} PlatoDbFileHeader;
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    float    lo[PLATO_DIM];
+    float    hi[PLATO_DIM];
+    float    center[PLATO_DIM];
+    float    radius;
+    float    max_norm;
+    uint32_t crc32c;
+    uint32_t reserved;
+} PlatoDbDiskTile;
+
+typedef struct {
+    uint8_t  magic[4];
+    uint32_t op;
+    uint64_t seq;
+    uint64_t trace_idx;
+    uint32_t payload_bytes;
+    uint32_t rec_crc32c;
+} PlatoDbWalRecHdr;
+
+typedef struct {
+    size_t   wal_replayed;
+    size_t   wal_skipped_committed;
+    size_t   wal_skipped_bytes;
+    int      wal_corrupt_detected;
+    int      checkpointed;
+    uint64_t wal_seq;
+} PlatoDbRecoveryStats;
+
+typedef char plato_db_hdr_size_check[(sizeof(PlatoDbFileHeader) == 64u) ? 1 : -1];
+typedef char plato_db_tile_size_check[(sizeof(PlatoDbDiskTile) == 800u) ? 1 : -1];
+typedef char plato_db_wal_hdr_size_check[(sizeof(PlatoDbWalRecHdr) == 32u) ? 1 : -1];
+
 #ifdef __cplusplus
 }
 #endif
+
+#if defined(__unix__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE))
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static inline size_t plato_db_align64(size_t v) {
+    return (v + 63u) & ~(size_t)63u;
+}
+
+static inline void plato_db_munmap_cb(void *base, size_t len) {
+    if (base && len > 0u) munmap(base, len);
+}
+
+static inline int plato_db_sidecar_path(const char *db_path, const char *suffix, char *out, size_t cap) {
+    if (!db_path || db_path[0] == '\0' || !suffix || !out || cap == 0u) return -1;
+    int n = snprintf(out, cap, "%s%s", db_path, suffix);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static inline int plato_db_temp_path(const char *db_path, char *out, size_t cap) {
+    const char *slash = strrchr(db_path, '/');
+    int n;
+    if (!slash) {
+        n = snprintf(out, cap, ".platodb.tmp.XXXXXX");
+    } else if (slash == db_path) {
+        n = snprintf(out, cap, "/.platodb.tmp.XXXXXX");
+    } else {
+        int dlen = (int)(slash - db_path);
+        n = snprintf(out, cap, "%.*s/.platodb.tmp.XXXXXX", dlen, db_path);
+    }
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static inline int plato_db_fsync_parent_dir(const char *path) {
+    const char *slash = strrchr(path, '/');
+    char dirbuf[4096];
+    const char *dir = ".";
+    if (slash) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen == 0u) {
+            dir = "/";
+        } else if (dlen < sizeof(dirbuf)) {
+            memcpy(dirbuf, path, dlen);
+            dirbuf[dlen] = '\0';
+            dir = dirbuf;
+        } else {
+            return -1;
+        }
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd);
+    if (close(dfd) != 0) rc = -1;
+    return rc;
+}
+
+static inline int plato_db_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0u;
+    while (done < len) {
+        ssize_t w = write(fd, p + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static inline int plato_db_pwrite_all(int fd, const void *buf, size_t len, off_t off) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0u;
+    while (done < len) {
+        ssize_t w = pwrite(fd, p + done, len - done, off + (off_t)done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static inline ssize_t plato_db_read_some(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0u;
+    while (done < len) {
+        ssize_t r = read(fd, p + done, len - done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        done += (size_t)r;
+    }
+    return (ssize_t)done;
+}
+
+/* Dedicated sidecar lock file (never renamed/unlinked) prevents flock inode-swap races. */
+static inline int plato_db_lock_open(const char *db_path, int exclusive) {
+    char lock_path[4096];
+    if (plato_db_sidecar_path(db_path, ".lock", lock_path, sizeof(lock_path)) != 0) return -1;
+    int fd = open(lock_path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) return -1;
+    int op = exclusive ? LOCK_EX : LOCK_SH;
+    while (flock(fd, op) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static inline void plato_db_lock_close(int lock_fd) {
+    if (lock_fd >= 0) {
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+    }
+}
+
+static inline int plato_db_validate_mapped(const uint8_t *map, size_t msize, PlatoDbFileHeader *out_hdr) {
+    if (!map || msize < sizeof(PlatoDbFileHeader)) return -1;
+    PlatoDbFileHeader hdr;
+    memcpy(&hdr, map, sizeof(hdr));
+    if (memcmp(hdr.magic, PLATO_DB_FILE_MAGIC, 8u) != 0) return -1;
+    if (hdr.version != PLATO_DB_FILE_VERSION || hdr.dim != PLATO_DIM ||
+        hdr.tile_rows != PLATO_TILE || hdr.flags != 0u) return -1;
+    if (hdr.n_traces == 0u) return -1;
+    uint32_t expect_hcrc = plato_crc32c(&hdr, offsetof(PlatoDbFileHeader, header_crc32c));
+    if (hdr.header_crc32c != expect_hcrc) return -1;
+    if (hdr.tiles_offset != sizeof(PlatoDbFileHeader)) return -1;
+    if ((hdr.traces_offset & 63u) != 0u) return -1;
+
+    uint64_t n_tiles64 = (hdr.n_traces - 1u) / (uint64_t)PLATO_TILE + 1u;
+    if (n_tiles64 > (uint64_t)((size_t)-1)) return -1;
+    size_t n_tiles = (size_t)n_tiles64;
+    size_t n_traces = (size_t)hdr.n_traces;
+    if ((uint64_t)n_traces != hdr.n_traces) return -1;
+
+    size_t tiles_bytes = 0u, trace_bytes = 0u;
+    if (plato_mul_overflow(n_tiles, sizeof(PlatoDbDiskTile), &tiles_bytes)) return -1;
+    if (plato_mul_overflow(n_traces, (size_t)PLATO_DIM * sizeof(float), &trace_bytes)) return -1;
+    if (tiles_bytes > ((size_t)-1) - sizeof(PlatoDbFileHeader) - 63u) return -1;
+    size_t expect_traces_off = plato_db_align64(sizeof(PlatoDbFileHeader) + tiles_bytes);
+    if (hdr.traces_offset != (uint64_t)expect_traces_off) return -1;
+    if (trace_bytes > ((size_t)-1) - expect_traces_off) return -1;
+    size_t expect_size = expect_traces_off + trace_bytes;
+    if (msize != expect_size) return -1;
+
+    uint32_t pcrc = plato_crc32c(map + sizeof(PlatoDbFileHeader), msize - sizeof(PlatoDbFileHeader));
+    if (hdr.payload_crc32c != pcrc) return -1;
+
+    const float *traces = (const float *)(map + expect_traces_off);
+    for (size_t t = 0u; t < n_tiles; t++) {
+        PlatoDbDiskTile dt;
+        memcpy(&dt, map + sizeof(PlatoDbFileHeader) + t * sizeof(PlatoDbDiskTile), sizeof(dt));
+        uint64_t es = (uint64_t)t * (uint64_t)PLATO_TILE;
+        uint64_t ee = es + (uint64_t)PLATO_TILE;
+        if (ee > hdr.n_traces) ee = hdr.n_traces;
+        if (dt.start != es || dt.end != ee || dt.reserved != 0u) return -1;
+        if (!isfinite(dt.radius) || !isfinite(dt.max_norm) || dt.radius < 0.0f || dt.max_norm < 0.0f) return -1;
+        uint32_t tcrc = plato_crc32c(
+            traces + (size_t)dt.start * PLATO_DIM,
+            (size_t)(dt.end - dt.start) * PLATO_DIM * sizeof(float)
+        );
+        if (tcrc != dt.crc32c) return -1;
+    }
+
+    if (out_hdr) *out_hdr = hdr;
+    return 0;
+}
+
+static inline int plato_db_save_atomic_locked(const PlatoDB *db, const char *path, uint64_t wal_seq) {
+    if (!db || !db->traces || !db->tiles || db->n_traces == 0u || db->n_tiles == 0u ||
+        !path || path[0] == '\0') return -1;
+    size_t expect_tiles = (db->n_traces - 1u) / PLATO_TILE + 1u;
+    if (db->n_tiles != expect_tiles) return -1;
+    size_t tiles_bytes = 0u, trace_bytes = 0u;
+    if (plato_mul_overflow(db->n_tiles, sizeof(PlatoDbDiskTile), &tiles_bytes)) return -1;
+    if (plato_mul_overflow(db->n_traces, (size_t)PLATO_DIM * sizeof(float), &trace_bytes)) return -1;
+    if (tiles_bytes > ((size_t)-1) - sizeof(PlatoDbFileHeader) - 63u) return -1;
+    size_t traces_off = plato_db_align64(sizeof(PlatoDbFileHeader) + tiles_bytes);
+    size_t pad_bytes = traces_off - (sizeof(PlatoDbFileHeader) + tiles_bytes);
+
+    char tmp_path[4096];
+    if (plato_db_temp_path(path, tmp_path, sizeof(tmp_path)) != 0) return -1;
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -1;
+
+    int rc = -1, renamed = 0;
+    PlatoDbFileHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, PLATO_DB_FILE_MAGIC, 8u);
+    hdr.version = PLATO_DB_FILE_VERSION;
+    hdr.dim = PLATO_DIM;
+    hdr.tile_rows = PLATO_TILE;
+    hdr.n_traces = (uint64_t)db->n_traces;
+    hdr.wal_seq = wal_seq;
+    hdr.tiles_offset = sizeof(PlatoDbFileHeader);
+    hdr.traces_offset = (uint64_t)traces_off;
+
+    if (plato_db_write_all(fd, &hdr, sizeof(hdr)) != 0) goto cleanup;
+
+    uint32_t pcrc = 0xFFFFFFFFu;
+    for (size_t t = 0u; t < db->n_tiles; t++) {
+        PlatoDbDiskTile dt;
+        memset(&dt, 0, sizeof(dt));
+        dt.start = (uint64_t)db->tiles[t].start;
+        dt.end = (uint64_t)db->tiles[t].end;
+        memcpy(dt.lo, db->tiles[t].lo, sizeof(dt.lo));
+        memcpy(dt.hi, db->tiles[t].hi, sizeof(dt.hi));
+        memcpy(dt.center, db->tiles[t].center, sizeof(dt.center));
+        dt.radius = db->tiles[t].radius;
+        dt.max_norm = db->tiles[t].max_norm;
+        dt.crc32c = db->tiles[t].crc32c;
+        dt.reserved = 0u;
+        if (plato_db_write_all(fd, &dt, sizeof(dt)) != 0) goto cleanup;
+        pcrc = plato_crc32c_update(pcrc, &dt, sizeof(dt));
+    }
+    if (pad_bytes > 0u) {
+        uint8_t zeros[64];
+        memset(zeros, 0, sizeof(zeros));
+        if (plato_db_write_all(fd, zeros, pad_bytes) != 0) goto cleanup;
+        pcrc = plato_crc32c_update(pcrc, zeros, pad_bytes);
+    }
+    if (plato_db_write_all(fd, db->traces, trace_bytes) != 0) goto cleanup;
+    pcrc = plato_crc32c_update(pcrc, db->traces, trace_bytes);
+
+    hdr.payload_crc32c = ~pcrc;
+    hdr.header_crc32c = plato_crc32c(&hdr, offsetof(PlatoDbFileHeader, header_crc32c));
+    if (plato_db_pwrite_all(fd, &hdr, sizeof(hdr), 0) != 0) goto cleanup;
+    if (fsync(fd) != 0) goto cleanup;
+    if (close(fd) != 0) { fd = -1; goto cleanup; }
+    fd = -1;
+
+    if (rename(tmp_path, path) != 0) goto cleanup;
+    renamed = 1;
+    if (plato_db_fsync_parent_dir(path) != 0) goto cleanup;
+    rc = 0;
+
+cleanup:
+    if (fd >= 0) close(fd);
+    if (!renamed) unlink(tmp_path);
+    return rc;
+}
+
+static inline int plato_db_save_atomic_seq(const PlatoDB *db, const char *path, uint64_t wal_seq) {
+    if (!db || !path || path[0] == '\0') return -1;
+    int lfd = plato_db_lock_open(path, 1);
+    if (lfd < 0) return -1;
+    int rc = plato_db_save_atomic_locked(db, path, wal_seq);
+    plato_db_lock_close(lfd);
+    return rc;
+}
+
+static inline int plato_db_save_atomic(const PlatoDB *db, const char *path) {
+    return plato_db_save_atomic_seq(db, path, 0u);
+}
+
+static inline int plato_db_open_mmap_unlocked(const char *path, PlatoDB *db, uint64_t *out_wal_seq) {
+    if (!path || !db) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(PlatoDbFileHeader)) {
+        close(fd);
+        return -1;
+    }
+    size_t msize = (size_t)st.st_size;
+    void *map = mmap(NULL, msize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return -1;
+
+    PlatoDbFileHeader hdr;
+    if (plato_db_validate_mapped((const uint8_t *)map, msize, &hdr) != 0) {
+        munmap(map, msize);
+        return -1;
+    }
+
+    size_t n_traces = (size_t)hdr.n_traces;
+    size_t n_tiles = (n_traces - 1u) / PLATO_TILE + 1u;
+    PlatoTile *tiles = (PlatoTile *)calloc(n_tiles, sizeof(PlatoTile));
+    if (!tiles) {
+        munmap(map, msize);
+        return -1;
+    }
+    const uint8_t *base = (const uint8_t *)map;
+    for (size_t t = 0u; t < n_tiles; t++) {
+        PlatoDbDiskTile dt;
+        memcpy(&dt, base + sizeof(PlatoDbFileHeader) + t * sizeof(PlatoDbDiskTile), sizeof(dt));
+        tiles[t].start = (size_t)dt.start;
+        tiles[t].end = (size_t)dt.end;
+        memcpy(tiles[t].lo, dt.lo, sizeof(dt.lo));
+        memcpy(tiles[t].hi, dt.hi, sizeof(dt.hi));
+        memcpy(tiles[t].center, dt.center, sizeof(dt.center));
+        tiles[t].radius = dt.radius;
+        tiles[t].max_norm = dt.max_norm;
+        tiles[t].crc32c = dt.crc32c;
+    }
+
+    db->traces = (const float *)(base + (size_t)hdr.traces_offset);
+    db->n_traces = n_traces;
+    db->n_tiles = n_tiles;
+    db->tiles = tiles;
+    db->owns_traces = 0;
+    db->mmap_base = map;
+    db->mmap_len = msize;
+    db->unmap_fn = plato_db_munmap_cb;
+    if (out_wal_seq) *out_wal_seq = hdr.wal_seq;
+    return 0;
+}
+
+/* Read-only zero-copy mmap open isolated from concurrent atomic writers via LOCK_SH. */
+static inline int plato_db_open_mmap(const char *path, PlatoDB *db, uint64_t *out_wal_seq) {
+    if (!path || path[0] == '\0' || !db) return -1;
+    int lfd = plato_db_lock_open(path, 0);
+    if (lfd < 0) return -1;
+    int rc = plato_db_open_mmap_unlocked(path, db, out_wal_seq);
+    plato_db_lock_close(lfd);
+    return rc;
+}
+
+static inline int plato_db_wal_append(
+    const char *db_path,
+    uint32_t op,
+    uint64_t seq,
+    uint64_t trace_idx,
+    const float trace[PLATO_DIM]
+) {
+    if (!db_path || db_path[0] == '\0' || !trace || seq == 0u) return -1;
+    if (op != PLATO_WAL_OP_APPEND_TRACE && op != PLATO_WAL_OP_UPDATE_TRACE) return -1;
+    char wal_path[4096];
+    if (plato_db_sidecar_path(db_path, ".wal", wal_path, sizeof(wal_path)) != 0) return -1;
+
+    int lfd = plato_db_lock_open(db_path, 1);
+    if (lfd < 0) return -1;
+
+    int created = (access(wal_path, F_OK) != 0);
+    int wfd = open(wal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (wfd < 0) {
+        plato_db_lock_close(lfd);
+        return -1;
+    }
+
+    PlatoDbWalRecHdr rh;
+    memset(&rh, 0, sizeof(rh));
+    memcpy(rh.magic, PLATO_WAL_MAGIC, 4u);
+    rh.op = op;
+    rh.seq = seq;
+    rh.trace_idx = trace_idx;
+    rh.payload_bytes = (uint32_t)(PLATO_DIM * sizeof(float));
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = plato_crc32c_update(crc, &rh, offsetof(PlatoDbWalRecHdr, rec_crc32c));
+    crc = plato_crc32c_update(crc, trace, (size_t)PLATO_DIM * sizeof(float));
+    rh.rec_crc32c = ~crc;
+
+    uint8_t frame[sizeof(PlatoDbWalRecHdr) + PLATO_DIM * sizeof(float)];
+    memcpy(frame, &rh, sizeof(rh));
+    memcpy(frame + sizeof(rh), trace, (size_t)PLATO_DIM * sizeof(float));
+
+    int rc = -1;
+    if (plato_db_write_all(wfd, frame, sizeof(frame)) == 0 && fsync(wfd) == 0) {
+        rc = 0;
+    }
+    if (close(wfd) != 0) rc = -1;
+    if (rc == 0 && created && plato_db_fsync_parent_dir(wal_path) != 0) rc = -1;
+
+    plato_db_lock_close(lfd);
+    return rc;
+}
+
+static inline int plato_db_open_recover(const char *path, PlatoDB *db, PlatoDbRecoveryStats *out_stats) {
+    if (!path || path[0] == '\0' || !db) return -1;
+    PlatoDbRecoveryStats st;
+    memset(&st, 0, sizeof(st));
+    char wal_path[4096];
+    if (plato_db_sidecar_path(path, ".wal", wal_path, sizeof(wal_path)) != 0) return -1;
+
+    /* Fast path: no pending WAL -> zero-copy mmap under LOCK_SH. */
+    int lfd = plato_db_lock_open(path, 0);
+    if (lfd < 0) return -1;
+    struct stat wst;
+    int has_wal = (stat(wal_path, &wst) == 0 && S_ISREG(wst.st_mode) && wst.st_size > 0);
+    if (!has_wal) {
+        int rc = plato_db_open_mmap_unlocked(path, db, &st.wal_seq);
+        plato_db_lock_close(lfd);
+        if (rc == 0 && out_stats) *out_stats = st;
+        return rc;
+    }
+    plato_db_lock_close(lfd);
+
+    /* Recovery path: hold LOCK_EX across WAL replay + atomic checkpoint + WAL truncate. */
+    lfd = plato_db_lock_open(path, 1);
+    if (lfd < 0) return -1;
+
+    int wfd = open(wal_path, O_RDWR);
+    if (wfd < 0) {
+        int rc = plato_db_open_mmap_unlocked(path, db, &st.wal_seq);
+        plato_db_lock_close(lfd);
+        if (rc == 0 && out_stats) *out_stats = st;
+        return rc;
+    }
+    if (fstat(wfd, &wst) != 0 || !S_ISREG(wst.st_mode) || wst.st_size == 0) {
+        close(wfd);
+        int rc = plato_db_open_mmap_unlocked(path, db, &st.wal_seq);
+        plato_db_lock_close(lfd);
+        if (rc == 0 && out_stats) *out_stats = st;
+        return rc;
+    }
+
+    PlatoDB base_db;
+    memset(&base_db, 0, sizeof(base_db));
+    uint64_t base_seq = 0u;
+    if (plato_db_open_mmap_unlocked(path, &base_db, &base_seq) != 0) {
+        close(wfd);
+        plato_db_lock_close(lfd);
+        return -1;
+    }
+
+    size_t row_bytes = (size_t)PLATO_DIM * sizeof(float);
+    size_t cur_n = base_db.n_traces;
+    size_t cur_cap = cur_n;
+    size_t init_bytes = 0u;
+    if (plato_mul_overflow(cur_cap, row_bytes, &init_bytes)) {
+        plato_db_free(&base_db);
+        close(wfd);
+        plato_db_lock_close(lfd);
+        return -1;
+    }
+    float *buf = (float *)malloc(init_bytes);
+    if (!buf) {
+        plato_db_free(&base_db);
+        close(wfd);
+        plato_db_lock_close(lfd);
+        return -1;
+    }
+    memcpy(buf, base_db.traces, init_bytes);
+    plato_db_free(&base_db);
+
+    const size_t wal_sz = (size_t)wst.st_size;
+    const size_t frame_sz = sizeof(PlatoDbWalRecHdr) + PLATO_DIM * sizeof(float);
+    uint8_t frame[sizeof(PlatoDbWalRecHdr) + PLATO_DIM * sizeof(float)];
+    size_t wal_pos = 0u;
+    uint64_t last_seq = base_seq;
+
+    while (wal_pos < wal_sz) {
+        size_t remain = wal_sz - wal_pos;
+        if (remain < frame_sz) {
+            st.wal_corrupt_detected = 1;
+            st.wal_skipped_bytes = remain;
+            break;
+        }
+        ssize_t got = plato_db_read_some(wfd, frame, frame_sz);
+        if (got < 0) {
+            free(buf);
+            close(wfd);
+            plato_db_lock_close(lfd);
+            return -1;
+        }
+        if ((size_t)got < frame_sz) {
+            st.wal_corrupt_detected = 1;
+            st.wal_skipped_bytes = remain;
+            break;
+        }
+
+        PlatoDbWalRecHdr rh;
+        memcpy(&rh, frame, sizeof(rh));
+        uint32_t crc = 0xFFFFFFFFu;
+        crc = plato_crc32c_update(crc, &rh, offsetof(PlatoDbWalRecHdr, rec_crc32c));
+        crc = plato_crc32c_update(crc, frame + sizeof(rh), row_bytes);
+        uint32_t expect_crc = ~crc;
+
+        if (memcmp(rh.magic, PLATO_WAL_MAGIC, 4u) != 0 ||
+            rh.payload_bytes != (uint32_t)row_bytes ||
+            rh.seq == 0u ||
+            rh.rec_crc32c != expect_crc ||
+            (rh.op != PLATO_WAL_OP_APPEND_TRACE && rh.op != PLATO_WAL_OP_UPDATE_TRACE)) {
+            st.wal_corrupt_detected = 1;
+            st.wal_skipped_bytes = remain;
+            break;
+        }
+        if (rh.seq <= base_seq) {
+            st.wal_skipped_committed++;
+            wal_pos += frame_sz;
+            continue;
+        }
+        if (rh.seq <= last_seq) {
+            st.wal_corrupt_detected = 1;
+            st.wal_skipped_bytes = remain;
+            break;
+        }
+
+        if (rh.op == PLATO_WAL_OP_APPEND_TRACE) {
+            if (rh.trace_idx != (uint64_t)cur_n) {
+                st.wal_corrupt_detected = 1;
+                st.wal_skipped_bytes = remain;
+                break;
+            }
+            if (cur_n == cur_cap) {
+                size_t new_cap = (cur_cap < 16u) ? 16u : (cur_cap <= ((size_t)-1) / 2u ? cur_cap * 2u : 0u);
+                size_t new_bytes = 0u;
+                if (new_cap == 0u || plato_mul_overflow(new_cap, row_bytes, &new_bytes)) {
+                    free(buf);
+                    close(wfd);
+                    plato_db_lock_close(lfd);
+                    return -1;
+                }
+                float *nbuf = (float *)realloc(buf, new_bytes);
+                if (!nbuf) {
+                    free(buf);
+                    close(wfd);
+                    plato_db_lock_close(lfd);
+                    return -1;
+                }
+                buf = nbuf;
+                cur_cap = new_cap;
+            }
+            memcpy(buf + cur_n * PLATO_DIM, frame + sizeof(rh), row_bytes);
+            cur_n++;
+        } else {
+            if (rh.trace_idx >= (uint64_t)cur_n) {
+                st.wal_corrupt_detected = 1;
+                st.wal_skipped_bytes = remain;
+                break;
+            }
+            memcpy(buf + (size_t)rh.trace_idx * PLATO_DIM, frame + sizeof(rh), row_bytes);
+        }
+
+        last_seq = rh.seq;
+        st.wal_replayed++;
+        wal_pos += frame_sz;
+    }
+
+    int rc = -1;
+    if (st.wal_replayed == 0u) {
+        free(buf);
+        if (ftruncate(wfd, 0) == 0 && fsync(wfd) == 0) {
+            rc = plato_db_open_mmap_unlocked(path, db, &st.wal_seq);
+        }
+    } else {
+        PlatoDB rebuilt;
+        memset(&rebuilt, 0, sizeof(rebuilt));
+        if (plato_db_build(buf, cur_n, 1, &rebuilt) != 0) {
+            free(buf);
+        } else if (plato_db_save_atomic_locked(&rebuilt, path, last_seq) != 0) {
+            plato_db_free(&rebuilt);
+        } else if (ftruncate(wfd, 0) != 0 || fsync(wfd) != 0) {
+            plato_db_free(&rebuilt);
+        } else {
+            *db = rebuilt;
+            st.checkpointed = 1;
+            st.wal_seq = last_seq;
+            rc = 0;
+        }
+    }
+
+    close(wfd);
+    plato_db_lock_close(lfd);
+    if (rc == 0 && out_stats) *out_stats = st;
+    return rc;
+}
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* __unix__ && (_GNU_SOURCE || _DEFAULT_SOURCE) */
 
 #endif /* XENO_PLATO_DB_H */
